@@ -115,7 +115,7 @@ def wait_week_loaded(page, previous_first_id: str = "", timeout: int = 20000) ->
 
 def open_search(page, target: dict, start_date: str) -> None:
     """ホーム画面から種目・公園・日付を指定して空き状況画面を開く。"""
-    page.goto(BASE_URL, wait_until="domcontentloaded")
+    page.goto(BASE_URL, wait_until="domcontentloaded", timeout=60000)
     page.wait_for_selector("#purpose-home")
     select_by_text(page, "#purpose-home", target["sport"])
     # 種目を選ぶと公園の一覧が読み込まれる
@@ -264,13 +264,18 @@ def main() -> int:
         browser = p.chromium.launch()
         page = browser.new_page(locale="ja-JP", timezone_id="Asia/Tokyo")
         for target in config["targets"]:
-            try:
-                slots = scan_target(page, target, start_date)
-                print(f"{target['sport']} / {target['park']}: 空き {len(slots)} 枠")
-                all_found.extend(slots)
-            except Exception as e:  # 1件失敗しても他の対象は続ける
-                print(f"[警告] {target.get('park')} のチェックに失敗: {e}", file=sys.stderr)
-                failed_parks.add(target.get("park", ""))
+            for attempt in (1, 2):  # サイトが遅いことがあるので1回だけやり直す
+                try:
+                    slots = scan_target(page, target, start_date)
+                    print(f"{target['sport']} / {target['park']}: 空き {len(slots)} 枠")
+                    all_found.extend(slots)
+                    break
+                except Exception as e:  # 1件失敗しても他の対象は続ける
+                    print(f"[警告] {target.get('park')} のチェックに失敗（{attempt}回目）: {e}", file=sys.stderr)
+                    if attempt == 2:
+                        failed_parks.add(target.get("park", ""))
+                    else:
+                        time.sleep(10)
             time.sleep(2)  # サイトに負担をかけないよう間隔をあける
         browser.close()
 
@@ -290,6 +295,9 @@ def main() -> int:
 
     if not args.dry_run:
         save_state(current)
+    if failed_parks and len(failed_parks) == len(config["targets"]):
+        print("[エラー] すべての監視対象でチェックに失敗しました。", file=sys.stderr)
+        return 1  # GitHub Actions で ❌ になるようにする
     return 0
 
 
