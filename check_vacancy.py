@@ -72,21 +72,26 @@ def select_by_text(page, selector: str, wanted: str) -> str:
 
 
 READ_WEEK_JS = """
-() => [...document.querySelectorAll('#week-info tbody tr')].flatMap(tr => {
-  const th = tr.querySelector('th');
-  const time = th ? th.innerText.trim() : '';
-  return [...tr.querySelectorAll('td[id]')].map(td => {
-    const img = td.querySelector('img.calendar-status');
-    const span = td.querySelector('.calendar-availability span');
-    return {
-      id: td.id,
-      time: time,
-      alt: img ? (img.getAttribute('alt') || '') : '',
-      src: img ? (img.getAttribute('src') || '') : '',
-      count: span ? span.innerText.trim() : '',
-    };
+() => {
+  // 列見出しの class（saturday / holiday）から土曜・日祝を判定する
+  const heads = [...document.querySelectorAll('#week-info thead th')].slice(1).map(th => th.className);
+  return [...document.querySelectorAll('#week-info tbody tr')].flatMap(tr => {
+    const th = tr.querySelector('th');
+    const time = th ? th.innerText.trim() : '';
+    return [...tr.querySelectorAll('td[id]')].map((td, i) => {
+      const img = td.querySelector('img.calendar-status');
+      const span = td.querySelector('.calendar-availability span');
+      return {
+        id: td.id,
+        time: time,
+        dayClass: heads[i] || '',
+        alt: img ? (img.getAttribute('alt') || '') : '',
+        src: img ? (img.getAttribute('src') || '') : '',
+        count: span ? span.innerText.trim() : '',
+      };
+    });
   });
-})
+}
 """
 
 
@@ -96,14 +101,14 @@ def first_cell_id(page) -> str:
     )
 
 
-def wait_week_loaded(page, previous_first_id: str = "") -> None:
+def wait_week_loaded(page, previous_first_id: str = "", timeout: int = 20000) -> None:
     page.wait_for_function(
         """prev => {
             const t = document.querySelector('#week-info td[id]');
             return t && t.id !== prev && t.querySelector('img.calendar-status');
         }""",
         arg=previous_first_id,
-        timeout=20000,
+        timeout=timeout,
     )
     time.sleep(1)  # 描画が終わるのを少し待つ
 
@@ -121,7 +126,12 @@ def open_search(page, target: dict, start_date: str) -> None:
     page.fill("#daystart-home", start_date)
     page.click("#btn-go")
     page.wait_for_url("**/rsvWOpeInstSrchVacantAction.do*", timeout=30000)
-    wait_week_loaded(page)
+    try:
+        wait_week_loaded(page, timeout=8000)
+    except PwTimeout:
+        # 検索直後に表が出ないことがあるので、施設を選び直して読み込ませる
+        page.evaluate("() => selectInst(2)")
+        wait_week_loaded(page)
 
 
 def facility_names(page) -> list[str]:
@@ -130,8 +140,28 @@ def facility_names(page) -> list[str]:
     )
 
 
+def day_matches(rule_days: list[str], wd: str, is_holiday: bool) -> bool:
+    """rule_days: ["平日"] / ["土","日","祝"] など。空なら全日。"""
+    if not rule_days:
+        return True
+    if "祝" in rule_days and is_holiday:
+        return True
+    if "平日" in rule_days and wd in "月火水木金" and not is_holiday:
+        return True
+    # 祝日の月曜などは「月」ではなく「祝」として扱う
+    return wd in rule_days and not (is_holiday and wd in "月火水木金")
+
+
+def slot_wanted(rules: list[dict], wd: str, is_holiday: bool, time_label: str) -> bool:
+    for rule in rules:
+        times = {norm(t) for t in rule.get("times", [])}
+        if day_matches(rule.get("days", []), wd, is_holiday) and (not times or time_label in times):
+            return True
+    return False
+
+
 def scan_target(page, target: dict, start_date: str) -> list[dict]:
-    """1つの監視対象（種目×公園）について、空いている枠の一覧を返す。"""
+    """1つの監視対象（種目×公園）について、条件に合う空き枠の一覧を返す。"""
     open_search(page, target, start_date)
     facilities = facility_names(page)
     if target.get("facility"):
@@ -139,8 +169,7 @@ def scan_target(page, target: dict, start_date: str) -> list[dict]:
         if not facilities:
             raise RuntimeError(f"施設「{target['facility']}」が見つかりません。")
 
-    want_days = {d for d in target.get("weekdays", [])}
-    want_times = {norm(t) for t in target.get("times", [])}
+    rules = target.get("rules") or [{"days": [], "times": []}]
     weeks = int(target.get("weeks", 4))
 
     found = []
@@ -162,23 +191,27 @@ def scan_target(page, target: dict, start_date: str) -> list[dict]:
                 ymd, _, _ = cell["id"].partition("_")
                 day = dt.date(int(ymd[:4]), int(ymd[4:6]), int(ymd[6:8]))
                 wd = WEEKDAYS[day.weekday()]
+                is_holiday = "holiday" in cell["dayClass"] and wd != "日"
                 time_label = norm(cell["time"])
-                if want_days and wd not in want_days:
+                if not slot_wanted(rules, wd, is_holiday, time_label):
                     continue
-                if want_times and time_label not in want_times:
-                    continue
+                day_label = f"{wd}・祝" if is_holiday else wd
                 found.append({
                     "key": f"{target['park']}|{facility}|{cell['id']}",
                     "park": target["park"],
                     "facility": facility,
                     "date": day.isoformat(),
-                    "label": f"{day.month}/{day.day}({wd}) {time_label}〜",
+                    "label": f"{day.month}/{day.day}({day_label}) {time_label}〜",
                     "count": cell["count"],
                 })
             if w < weeks - 1:
                 before = first_cell_id(page)
                 page.click("#next-week")
-                wait_week_loaded(page, before)
+                try:
+                    wait_week_loaded(page, before)
+                except PwTimeout:
+                    print(f"  {w + 2}週目以降は表示されなかったので終了します")
+                    break
     return found
 
 
