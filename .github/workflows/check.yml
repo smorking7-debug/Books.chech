@@ -2,8 +2,8 @@ name: 空き状況チェック
 
 on:
   schedule:
-    # 15分ごと（GitHubの混雑で数分〜十数分遅れることがあります）
-    - cron: "*/15 * * * *"
+    # 10分ごと（GitHubの混雑で数分〜十数分遅れることがあります）
+    - cron: "*/10 * * * *"
   workflow_dispatch: # 手動実行ボタン
 
 permissions:
