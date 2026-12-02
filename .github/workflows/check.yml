@@ -1,0 +1,44 @@
+name: 空き状況チェック
+
+on:
+  schedule:
+    # 15分ごと（GitHubの混雑で数分〜十数分遅れることがあります）
+    - cron: "*/15 * * * *"
+  workflow_dispatch: # 手動実行ボタン
+
+permissions:
+  contents: write # state.json を保存するため
+
+concurrency:
+  group: check-vacancy
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: インストール
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: 空きをチェック
+        env:
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+        run: python check_vacancy.py
+
+      - name: 通知済みの状態を保存
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state.json
+          git diff --cached --quiet || (git commit -m "空き状況を更新" && git push)
