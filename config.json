@@ -1,0 +1,13 @@
+{
+  "start_date": "",
+  "targets": [
+    {
+      "sport": "テニス（ハード）",
+      "park": "有明テニスＡ屋外ハードコート",
+      "facility": "",
+      "weeks": 4,
+      "weekdays": ["土", "日"],
+      "times": []
+    }
+  ]
+}

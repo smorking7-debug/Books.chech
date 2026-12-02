@@ -1,0 +1,264 @@
+"""都立公園スポーツレクリエーション予約システムの空きをチェックして LINE に通知する。
+
+使い方:
+  python check_vacancy.py            # チェックして、新しい空きがあれば LINE に送信
+  python check_vacancy.py --dry-run  # LINE に送らず、結果を画面に表示するだけ
+  python check_vacancy.py --test-line  # LINE にテストメッセージを1通送る
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import sys
+import time
+import unicodedata
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import requests
+from playwright.sync_api import sync_playwright, TimeoutError as PwTimeout
+
+BASE_URL = "https://kouen.sports.metro.tokyo.lg.jp/web/"
+JST = ZoneInfo("Asia/Tokyo")
+WEEKDAYS = "月火水木金土日"
+HERE = Path(__file__).resolve().parent
+CONFIG_PATH = HERE / "config.json"
+STATE_PATH = HERE / "state.json"
+
+
+def norm(s: str) -> str:
+    """全角数字・全角英字などを半角にそろえて比較しやすくする。"""
+    return unicodedata.normalize("NFKC", s or "").replace(" ", "").replace("　", "")
+
+
+# ---------------------------------------------------------------- LINE
+def send_line(text: str) -> None:
+    token = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN")
+    user_id = os.environ.get("LINE_USER_ID", "").strip()
+    if not token:
+        raise RuntimeError("環境変数 LINE_CHANNEL_ACCESS_TOKEN を設定してください。")
+    # LINE のテキストメッセージは 1 通 5000 文字まで
+    if len(text) > 4900:
+        text = text[:4900] + "\n…（以下省略）"
+    messages = [{"type": "text", "text": text}]
+    if user_id:
+        # ユーザーIDがあればその人だけに送る
+        url, body = "https://api.line.me/v2/bot/message/push", {"to": user_id, "messages": messages}
+    else:
+        # ユーザーIDがなければ、公式アカウントの友だち全員に一斉送信
+        url, body = "https://api.line.me/v2/bot/message/broadcast", {"messages": messages}
+    r = requests.post(
+        url,
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        json=body,
+        timeout=20,
+    )
+    if r.status_code != 200:
+        raise RuntimeError(f"LINE送信に失敗しました: {r.status_code} {r.text}")
+
+
+# ---------------------------------------------------------------- scraping
+def select_by_text(page, selector: str, wanted: str) -> str:
+    """<select> の中から、表示名に wanted を含む選択肢を選ぶ。"""
+    options = page.eval_on_selector_all(
+        f"{selector} option", "os => os.map(o => [o.value, o.text])"
+    )
+    for value, label in options:
+        if value != "0" and norm(wanted) in norm(label):
+            page.select_option(selector, value)
+            return label
+    choices = [label for value, label in options if value != "0"]
+    raise RuntimeError(f"「{wanted}」が見つかりません。選べるのは: {choices}")
+
+
+READ_WEEK_JS = """
+() => [...document.querySelectorAll('#week-info tbody tr')].flatMap(tr => {
+  const th = tr.querySelector('th');
+  const time = th ? th.innerText.trim() : '';
+  return [...tr.querySelectorAll('td[id]')].map(td => {
+    const img = td.querySelector('img.calendar-status');
+    const span = td.querySelector('.calendar-availability span');
+    return {
+      id: td.id,
+      time: time,
+      alt: img ? (img.getAttribute('alt') || '') : '',
+      src: img ? (img.getAttribute('src') || '') : '',
+      count: span ? span.innerText.trim() : '',
+    };
+  });
+})
+"""
+
+
+def first_cell_id(page) -> str:
+    return page.evaluate(
+        "() => { const t = document.querySelector('#week-info td[id]'); return t ? t.id : ''; }"
+    )
+
+
+def wait_week_loaded(page, previous_first_id: str = "") -> None:
+    page.wait_for_function(
+        """prev => {
+            const t = document.querySelector('#week-info td[id]');
+            return t && t.id !== prev && t.querySelector('img.calendar-status');
+        }""",
+        arg=previous_first_id,
+        timeout=20000,
+    )
+    time.sleep(1)  # 描画が終わるのを少し待つ
+
+
+def open_search(page, target: dict, start_date: str) -> None:
+    """ホーム画面から種目・公園・日付を指定して空き状況画面を開く。"""
+    page.goto(BASE_URL, wait_until="domcontentloaded")
+    page.wait_for_selector("#purpose-home")
+    select_by_text(page, "#purpose-home", target["sport"])
+    # 種目を選ぶと公園の一覧が読み込まれる
+    page.wait_for_function(
+        "() => document.querySelectorAll('#bname-home option').length > 1", timeout=20000
+    )
+    select_by_text(page, "#bname-home", target["park"])
+    page.fill("#daystart-home", start_date)
+    page.click("#btn-go")
+    page.wait_for_url("**/rsvWOpeInstSrchVacantAction.do*", timeout=30000)
+    wait_week_loaded(page)
+
+
+def facility_names(page) -> list[str]:
+    return page.eval_on_selector_all(
+        "#facility-select option", "os => os.filter(o => o.value !== '0').map(o => o.text)"
+    )
+
+
+def scan_target(page, target: dict, start_date: str) -> list[dict]:
+    """1つの監視対象（種目×公園）について、空いている枠の一覧を返す。"""
+    open_search(page, target, start_date)
+    facilities = facility_names(page)
+    if target.get("facility"):
+        facilities = [f for f in facilities if norm(target["facility"]) in norm(f)]
+        if not facilities:
+            raise RuntimeError(f"施設「{target['facility']}」が見つかりません。")
+
+    want_days = {d for d in target.get("weekdays", [])}
+    want_times = {norm(t) for t in target.get("times", [])}
+    weeks = int(target.get("weeks", 4))
+
+    found = []
+    for i, facility in enumerate(facilities):
+        if i > 0:
+            open_search(page, target, start_date)  # 施設ごとに検索し直す（週の位置をリセット）
+        if len(facility_names(page)) > 1:
+            before = first_cell_id(page)
+            select_by_text(page, "#facility-select", facility)
+            try:
+                wait_week_loaded(page, before)
+            except PwTimeout:
+                wait_week_loaded(page)  # 表示が変わらない場合はそのまま読む
+
+        for w in range(weeks):
+            for cell in page.evaluate(READ_WEEK_JS):
+                if "calendar_available" not in cell["src"]:
+                    continue
+                ymd, _, _ = cell["id"].partition("_")
+                day = dt.date(int(ymd[:4]), int(ymd[4:6]), int(ymd[6:8]))
+                wd = WEEKDAYS[day.weekday()]
+                time_label = norm(cell["time"])
+                if want_days and wd not in want_days:
+                    continue
+                if want_times and time_label not in want_times:
+                    continue
+                found.append({
+                    "key": f"{target['park']}|{facility}|{cell['id']}",
+                    "park": target["park"],
+                    "facility": facility,
+                    "date": day.isoformat(),
+                    "label": f"{day.month}/{day.day}({wd}) {time_label}〜",
+                    "count": cell["count"],
+                })
+            if w < weeks - 1:
+                before = first_cell_id(page)
+                page.click("#next-week")
+                wait_week_loaded(page, before)
+    return found
+
+
+# ---------------------------------------------------------------- main
+def load_state() -> set[str]:
+    if STATE_PATH.exists():
+        return set(json.loads(STATE_PATH.read_text(encoding="utf-8")).get("available", []))
+    return set()
+
+
+def save_state(keys: set[str]) -> None:
+    STATE_PATH.write_text(
+        json.dumps({"available": sorted(keys)}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def build_message(slots: list[dict]) -> str:
+    lines = ["🔔 空きが出ました！"]
+    current = None
+    for s in sorted(slots, key=lambda s: (s["park"], s["facility"], s["date"], s["label"])):
+        head = f"\n【{s['park']} / {s['facility']}】"
+        if head != current:
+            lines.append(head)
+            current = head
+        count = f"（{s['count']}面）" if s["count"] else ""
+        lines.append(f"・{s['label']}{count}")
+    lines.append(f"\n予約はこちら: {BASE_URL}")
+    return "\n".join(lines)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry-run", action="store_true", help="LINEに送らず表示だけ")
+    ap.add_argument("--test-line", action="store_true", help="LINEにテスト送信")
+    args = ap.parse_args()
+
+    if args.test_line:
+        send_line("✅ 空き通知のテストです。このメッセージが届けば設定OKです。")
+        print("LINEにテストメッセージを送りました。")
+        return 0
+
+    config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    today = dt.datetime.now(JST).date()
+    start_date = config.get("start_date") or today.isoformat()
+
+    all_found: list[dict] = []
+    failed_parks: set[str] = set()
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(locale="ja-JP", timezone_id="Asia/Tokyo")
+        for target in config["targets"]:
+            try:
+                slots = scan_target(page, target, start_date)
+                print(f"{target['sport']} / {target['park']}: 空き {len(slots)} 枠")
+                all_found.extend(slots)
+            except Exception as e:  # 1件失敗しても他の対象は続ける
+                print(f"[警告] {target.get('park')} のチェックに失敗: {e}", file=sys.stderr)
+                failed_parks.add(target.get("park", ""))
+            time.sleep(2)  # サイトに負担をかけないよう間隔をあける
+        browser.close()
+
+    previous = load_state()
+    current = {s["key"] for s in all_found}
+    # チェックに失敗した公園は前回の状態を引き継ぐ（次回に同じ空きを重複通知しないため）
+    current |= {k for k in previous if k.split("|", 1)[0] in failed_parks}
+    new_slots = [s for s in all_found if s["key"] not in previous]
+
+    if new_slots:
+        msg = build_message(new_slots)
+        print(msg)
+        if not args.dry_run:
+            send_line(msg)
+    else:
+        print("新しい空きはありません。")
+
+    if not args.dry_run:
+        save_state(current)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
