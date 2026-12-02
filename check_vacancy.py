@@ -119,9 +119,16 @@ def open_search(page, target: dict, start_date: str) -> None:
     page.wait_for_selector("#purpose-home")
     select_by_text(page, "#purpose-home", target["sport"])
     # 種目を選ぶと公園の一覧が読み込まれる
-    page.wait_for_function(
-        "() => document.querySelectorAll('#bname-home option').length > 1", timeout=20000
-    )
+    want = norm(target["park"])
+    try:
+        page.wait_for_function(
+            """want => [...document.querySelectorAll('#bname-home option')].some(o =>
+                o.text.normalize('NFKC').replace(/\\s/g, '').includes(want))""",
+            arg=want,
+            timeout=20000,
+        )
+    except PwTimeout:
+        pass  # 見つからなければ次の select_by_text が候補一覧つきでエラーを出す
     select_by_text(page, "#bname-home", target["park"])
     page.fill("#daystart-home", start_date)
     page.click("#btn-go")
