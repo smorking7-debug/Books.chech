@@ -1,9 +1,7 @@
 name: 空き状況チェック
 
 on:
-  schedule:
-    - cron: "4,19,34,49 * * * *"
-  workflow_dispatch: # 手動実行ボタン
+  workflow_dispatch: # 外部タイマー（cron-job.org）および手動実行ボタン用
 
 permissions:
   contents: write # state.json を保存するため
