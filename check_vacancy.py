@@ -12,6 +12,7 @@ import os
 import sys
 import time
 import unicodedata
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -110,7 +111,7 @@ def wait_week_loaded(page, previous_first_id: str = "", timeout: int = 20000) ->
         arg=previous_first_id,
         timeout=timeout,
     )
-    time.sleep(1)  # 描画が終わるのを少し待つ
+    time.sleep(0.5)  # 描画が終わるのを少し待つ
 
 
 def open_search(page, target: dict, start_date: str) -> None:
@@ -133,10 +134,12 @@ def open_search(page, target: dict, start_date: str) -> None:
     page.fill("#daystart-home", start_date)
     page.click("#btn-go")
     page.wait_for_url("**/rsvWOpeInstSrchVacantAction.do*", timeout=30000)
+    # 検索直後は表が出ないことが多いので、すぐに施設を選び直して読み込ませる
+    page.wait_for_function("() => typeof selectInst === 'function'", timeout=20000)
+    page.evaluate("() => selectInst(2)")
     try:
-        wait_week_loaded(page, timeout=8000)
+        wait_week_loaded(page, timeout=15000)
     except PwTimeout:
-        # 検索直後に表が出ないことがあるので、施設を選び直して読み込ませる
         page.evaluate("() => selectInst(2)")
         wait_week_loaded(page)
 
@@ -222,6 +225,37 @@ def scan_target(page, target: dict, start_date: str) -> list[dict]:
     return found
 
 
+def run_target(args):
+    """1つの監視対象を専用のブラウザでチェックする（並列実行用）。"""
+    target, start_date = args
+    name = f"{target['sport']} / {target['park']}"
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        context = browser.new_context(locale="ja-JP", timezone_id="Asia/Tokyo")
+        # 画像やフォントは読み込まない（判定には不要。サイトへの負担も減らす）
+        context.route(
+            "**/*",
+            lambda route: route.abort()
+            if route.request.resource_type in ("image", "font", "media")
+            else route.continue_(),
+        )
+        page = context.new_page()
+        error = None
+        for attempt in (1, 2):  # サイトが遅いことがあるので1回だけやり直す
+            try:
+                slots = scan_target(page, target, start_date)
+                print(f"{name}: 空き {len(slots)} 枠", flush=True)
+                browser.close()
+                return target, slots, None
+            except Exception as e:  # 1件失敗しても他の対象は続ける
+                error = str(e)
+                print(f"[警告] {name} のチェックに失敗（{attempt}回目）: {e}", file=sys.stderr, flush=True)
+                if attempt == 1:
+                    time.sleep(10)
+        browser.close()
+        return target, [], error
+
+
 # ---------------------------------------------------------------- main
 def load_state() -> set[str]:
     if STATE_PATH.exists():
@@ -265,26 +299,19 @@ def main() -> int:
     today = dt.datetime.now(JST).date()
     start_date = config.get("start_date") or today.isoformat()
 
+    targets = config["targets"]
+    workers = max(1, min(int(config.get("parallel", 3)), len(targets)))
     all_found: list[dict] = []
     failed_parks: set[str] = set()
-    with sync_playwright() as p:
-        browser = p.chromium.launch()
-        page = browser.new_page(locale="ja-JP", timezone_id="Asia/Tokyo")
-        for target in config["targets"]:
-            for attempt in (1, 2):  # サイトが遅いことがあるので1回だけやり直す
-                try:
-                    slots = scan_target(page, target, start_date)
-                    print(f"{target['sport']} / {target['park']}: 空き {len(slots)} 枠")
-                    all_found.extend(slots)
-                    break
-                except Exception as e:  # 1件失敗しても他の対象は続ける
-                    print(f"[警告] {target.get('park')} のチェックに失敗（{attempt}回目）: {e}", file=sys.stderr)
-                    if attempt == 2:
-                        failed_parks.add(target.get("park", ""))
-                    else:
-                        time.sleep(10)
-            time.sleep(2)  # サイトに負担をかけないよう間隔をあける
-        browser.close()
+    failed_count = 0
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        results = pool.map(run_target, [(t, start_date) for t in targets])
+        for target, slots, error in results:
+            if error is None:
+                all_found.extend(slots)
+            else:
+                failed_parks.add(target.get("park", ""))
+                failed_count += 1
 
     previous = load_state()
     current = {s["key"] for s in all_found}
@@ -302,7 +329,7 @@ def main() -> int:
 
     if not args.dry_run:
         save_state(current)
-    if failed_parks and len(failed_parks) == len(config["targets"]):
+    if failed_count and failed_count == len(targets):
         print("[エラー] すべての監視対象でチェックに失敗しました。", file=sys.stderr)
         return 1  # GitHub Actions で ❌ になるようにする
     return 0
