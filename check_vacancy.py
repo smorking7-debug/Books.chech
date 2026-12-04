@@ -216,11 +216,20 @@ def scan_target(page, target: dict, start_date: str) -> list[dict]:
                 })
             if w < weeks - 1:
                 before = first_cell_id(page)
-                page.click("#next-week")
-                try:
-                    wait_week_loaded(page, before)
-                except PwTimeout:
-                    print(f"  {w + 2}週目以降は表示されなかったので終了します")
+                moved = False
+                for _ in range(2):  # 切り替わらなかったら「次週」をもう一度押す
+                    page.click("#next-week")
+                    try:
+                        wait_week_loaded(page, before)
+                        moved = True
+                        break
+                    except PwTimeout:
+                        if first_cell_id(page) != before:  # 実は切り替わっていた
+                            time.sleep(2)
+                            moved = True
+                            break
+                if not moved:
+                    print(f"  {target['park']}: {w + 2}週目以降は表示されなかったので終了します", flush=True)
                     break
     return found
 
