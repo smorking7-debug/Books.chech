@@ -234,9 +234,26 @@ def scan_target(page, target: dict, start_date: str) -> list[dict]:
     return found
 
 
+def notify_new(name: str, slots: list[dict], previous: set[str], dry_run: bool) -> set[str]:
+    """前回までに通知していない空きをすぐLINEに送る。送れなかった枠のキーを返す。"""
+    new_slots = [s for s in slots if s["key"] not in previous]
+    if not new_slots:
+        return set()
+    msg = build_message(new_slots)
+    print(msg, flush=True)
+    if dry_run:
+        return set()
+    try:
+        send_line(msg)
+        return set()
+    except Exception as e:
+        print(f"[警告] {name} の通知に失敗: {e}", file=sys.stderr, flush=True)
+        return {s["key"] for s in new_slots}  # 次回もう一度通知する
+
+
 def run_target(args):
-    """1つの監視対象を専用のブラウザでチェックする（並列実行用）。"""
-    target, start_date = args
+    """1つの監視対象を専用のブラウザでチェックし、新しい空きがあればすぐ通知する（並列実行用）。"""
+    target, start_date, previous, dry_run = args
     name = f"{target['sport']} / {target['park']}"
     with sync_playwright() as p:
         browser = p.chromium.launch()
@@ -255,14 +272,15 @@ def run_target(args):
                 slots = scan_target(page, target, start_date)
                 print(f"{name}: 空き {len(slots)} 枠", flush=True)
                 browser.close()
-                return target, slots, None
+                unsent = notify_new(name, slots, previous, dry_run)
+                return target, slots, None, unsent
             except Exception as e:  # 1件失敗しても他の対象は続ける
                 error = str(e)
                 print(f"[警告] {name} のチェックに失敗（{attempt}回目）: {e}", file=sys.stderr, flush=True)
                 if attempt == 1:
                     time.sleep(10)
         browser.close()
-        return target, [], error
+        return target, [], error, set()
 
 
 # ---------------------------------------------------------------- main
@@ -310,30 +328,26 @@ def main() -> int:
 
     targets = config["targets"]
     workers = max(1, min(int(config.get("parallel", 3)), len(targets)))
+    previous = load_state()
     all_found: list[dict] = []
     failed_parks: set[str] = set()
     failed_count = 0
+    unsent_keys: set[str] = set()
+    # 上から順にチェックを始め、公園ごとに見つけた時点で通知する
     with ProcessPoolExecutor(max_workers=workers) as pool:
-        results = pool.map(run_target, [(t, start_date) for t in targets])
-        for target, slots, error in results:
+        jobs = [(t, start_date, previous, args.dry_run) for t in targets]
+        for target, slots, error, unsent in pool.map(run_target, jobs):
             if error is None:
                 all_found.extend(slots)
+                unsent_keys |= unsent
             else:
                 failed_parks.add(target.get("park", ""))
                 failed_count += 1
 
-    previous = load_state()
-    current = {s["key"] for s in all_found}
+    current = {s["key"] for s in all_found} - unsent_keys
     # チェックに失敗した公園は前回の状態を引き継ぐ（次回に同じ空きを重複通知しないため）
     current |= {k for k in previous if k.split("|", 1)[0] in failed_parks}
-    new_slots = [s for s in all_found if s["key"] not in previous]
-
-    if new_slots:
-        msg = build_message(new_slots)
-        print(msg)
-        if not args.dry_run:
-            send_line(msg)
-    else:
+    if not any(s["key"] not in previous for s in all_found):
         print("新しい空きはありません。")
 
     if not args.dry_run:
