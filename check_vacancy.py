@@ -1,9 +1,13 @@
 """都立公園スポーツレクリエーション予約システムの空きをチェックして LINE に通知する。
 
 使い方:
-  python check_vacancy.py            # チェックして、新しい空きがあれば LINE に送信
-  python check_vacancy.py --dry-run  # LINE に送らず、結果を画面に表示するだけ
-  python check_vacancy.py --test-line  # LINE にテストメッセージを1通送る
+  python check_vacancy.py            # チェックして、新しい空きがあれば通知（Discord / LINE）
+  python check_vacancy.py --dry-run  # 通知せず、結果を画面に表示するだけ
+  python check_vacancy.py --test     # 通知先にテストメッセージを1通送る
+
+通知先は環境変数で決まります（両方あれば両方に送ります）:
+  DISCORD_WEBHOOK_URL        Discord のウェブフックURL
+  LINE_CHANNEL_ACCESS_TOKEN  LINE のチャネルアクセストークン
 """
 import argparse
 import datetime as dt
@@ -56,6 +60,38 @@ def send_line(text: str) -> None:
     )
     if r.status_code != 200:
         raise RuntimeError(f"LINE送信に失敗しました: {r.status_code} {r.text}")
+
+
+def send_discord(text: str) -> None:
+    url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+    # Discord のメッセージは 1 通 2000 文字まで
+    if len(text) > 1900:
+        text = text[:1900] + "\n…（以下省略）"
+    r = requests.post(url, json={"content": text}, timeout=20)
+    if r.status_code not in (200, 204):
+        raise RuntimeError(f"Discord送信に失敗しました: {r.status_code} {r.text}")
+
+
+def send_notification(text: str) -> None:
+    """設定されている通知先（Discord / LINE）すべてに送る。"""
+    sent = False
+    errors = []
+    if os.environ.get("DISCORD_WEBHOOK_URL", "").strip():
+        try:
+            send_discord(text)
+            sent = True
+        except Exception as e:
+            errors.append(str(e))
+    if os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "").strip():
+        try:
+            send_line(text)
+            sent = True
+        except Exception as e:
+            errors.append(str(e))
+    if not sent:
+        raise RuntimeError(" / ".join(errors) or "通知先が設定されていません（DISCORD_WEBHOOK_URL か LINE_CHANNEL_ACCESS_TOKEN）。")
+    for e in errors:  # 片方だけ失敗した場合は警告だけ出す
+        print(f"[警告] {e}", file=sys.stderr, flush=True)
 
 
 # ---------------------------------------------------------------- scraping
@@ -244,7 +280,7 @@ def notify_new(name: str, slots: list[dict], previous: set[str], dry_run: bool) 
     if dry_run:
         return set()
     try:
-        send_line(msg)
+        send_notification(msg)
         return set()
     except Exception as e:
         print(f"[警告] {name} の通知に失敗: {e}", file=sys.stderr, flush=True)
@@ -314,12 +350,12 @@ def build_message(slots: list[dict]) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true", help="LINEに送らず表示だけ")
-    ap.add_argument("--test-line", action="store_true", help="LINEにテスト送信")
+    ap.add_argument("--test", "--test-line", dest="test", action="store_true", help="通知先にテスト送信")
     args = ap.parse_args()
 
-    if args.test_line:
-        send_line("✅ 空き通知のテストです。このメッセージが届けば設定OKです。")
-        print("LINEにテストメッセージを送りました。")
+    if args.test:
+        send_notification("✅ 空き通知のテストです。このメッセージが届けば設定OKです。")
+        print("テストメッセージを送りました。")
         return 0
 
     config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
