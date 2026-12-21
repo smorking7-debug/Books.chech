@@ -182,8 +182,20 @@ def open_search(page, target: dict, start_date: str) -> None:
     except PwTimeout:
         pass  # 見つからなければ次の select_by_text が候補一覧つきでエラーを出す
     select_by_text(page, site["park"], target["park"])
-    page.fill(site["date"], start_date)
-    page.click("#btn-go")
+    # 日付欄は「詳細表示」の中に隠れていることがあるので、画面操作ではなく直接値を入れる
+    page.evaluate(
+        """([sel, v]) => {
+            const d = document.querySelector(sel);
+            d.value = v;
+            d.dispatchEvent(new Event('input', {bubbles: true}));
+            d.dispatchEvent(new Event('change', {bubbles: true}));
+        }""",
+        [site["date"], start_date],
+    )
+    try:
+        page.evaluate("() => { setTimeout(() => document.getElementById('btn-go').click(), 0); }")
+    except Exception:
+        pass  # 押した直後に画面が切り替わって出るエラーは無視してよい
     page.wait_for_url("**/rsvWOpeInstSrchVacantAction.do*", timeout=30000)
     # 検索直後は表が出ないことが多いので、すぐに施設を選び直して読み込ませる
     page.wait_for_function("() => typeof selectInst === 'function'", timeout=20000)
