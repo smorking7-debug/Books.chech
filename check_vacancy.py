@@ -1,4 +1,4 @@
-"""都立公園スポーツレクリエーション予約システムの空きをチェックして LINE に通知する。
+"""施設予約システム（都立公園・港区）の空きをチェックして通知する。
 
 使い方:
   python check_vacancy.py            # チェックして、新しい空きがあれば通知（Discord / LINE）
@@ -13,6 +13,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import sys
 import time
 import unicodedata
@@ -24,6 +25,17 @@ import requests
 from playwright.sync_api import sync_playwright, TimeoutError as PwTimeout
 
 BASE_URL = "https://kouen.sports.metro.tokyo.lg.jp/web/"
+# 予約システムごとの違い（config.json の各公園に "site" で指定。省略時は tokyo）
+SITES = {
+    "tokyo": {  # 都立公園スポーツレクリエーション予約システム
+        "url": "https://kouen.sports.metro.tokyo.lg.jp/web/",
+        "purpose": "#purpose-home", "park": "#bname-home", "date": "#daystart-home",
+    },
+    "minato": {  # 港区施設予約システム
+        "url": "https://web101.rsv.ws-scs.jp/web/",
+        "purpose": "#purpose", "park": "#bname", "date": "#daystart",
+    },
+}
 JST = ZoneInfo("Asia/Tokyo")
 WEEKDAYS = "月火水木金土日"
 HERE = Path(__file__).resolve().parent
@@ -100,10 +112,12 @@ def select_by_text(page, selector: str, wanted: str) -> str:
     options = page.eval_on_selector_all(
         f"{selector} option", "os => os.map(o => [o.value, o.text])"
     )
-    for value, label in options:
-        if value != "0" and norm(wanted) in norm(label):
-            page.select_option(selector, value)
-            return label
+    # 完全一致を優先（「テニス」で「ソフトテニス」を選ばないように）、なければ部分一致
+    for match in (lambda l: norm(wanted) == norm(l), lambda l: norm(wanted) in norm(l)):
+        for value, label in options:
+            if value != "0" and match(label):
+                page.select_option(selector, value)
+                return label
     choices = [label for value, label in options if value != "0"]
     raise RuntimeError(f"「{wanted}」が見つかりません。選べるのは: {choices}")
 
@@ -152,22 +166,23 @@ def wait_week_loaded(page, previous_first_id: str = "", timeout: int = 20000) ->
 
 def open_search(page, target: dict, start_date: str) -> None:
     """ホーム画面から種目・公園・日付を指定して空き状況画面を開く。"""
-    page.goto(BASE_URL, wait_until="domcontentloaded", timeout=60000)
-    page.wait_for_selector("#purpose-home")
-    select_by_text(page, "#purpose-home", target["sport"])
-    # 種目を選ぶと公園の一覧が読み込まれる
+    site = SITES[target.get("site", "tokyo")]
+    page.goto(site["url"], wait_until="domcontentloaded", timeout=60000)
+    page.wait_for_selector(site["purpose"])
+    select_by_text(page, site["purpose"], target["sport"])
+    # 種目を選ぶと公園の一覧が読み込まれる（サイトによっては最初から全部ある）
     want = norm(target["park"])
     try:
         page.wait_for_function(
-            """want => [...document.querySelectorAll('#bname-home option')].some(o =>
+            """([sel, want]) => [...document.querySelectorAll(sel + ' option')].some(o =>
                 o.text.normalize('NFKC').replace(/\\s/g, '').includes(want))""",
-            arg=want,
+            arg=[site["park"], want],
             timeout=20000,
         )
     except PwTimeout:
         pass  # 見つからなければ次の select_by_text が候補一覧つきでエラーを出す
-    select_by_text(page, "#bname-home", target["park"])
-    page.fill("#daystart-home", start_date)
+    select_by_text(page, site["park"], target["park"])
+    page.fill(site["date"], start_date)
     page.click("#btn-go")
     page.wait_for_url("**/rsvWOpeInstSrchVacantAction.do*", timeout=30000)
     # 検索直後は表が出ないことが多いので、すぐに施設を選び直して読み込ませる
@@ -178,6 +193,15 @@ def open_search(page, target: dict, start_date: str) -> None:
     except PwTimeout:
         page.evaluate("() => selectInst(2)")
         wait_week_loaded(page)
+
+
+def time_label_of(raw: str) -> str:
+    """行見出しの時刻を「19時」の形にそろえる（港区は「1900」、都立公園は「１９時」）。"""
+    t = norm(raw)
+    if re.fullmatch(r"\d{3,4}", t):
+        h, m = divmod(int(t), 100)
+        return f"{h}時" if m == 0 else f"{h}時{m}分"
+    return t
 
 
 def facility_names(page) -> list[str]:
@@ -223,12 +247,18 @@ def scan_target(page, target: dict, start_date: str) -> list[dict]:
         if i > 0:
             open_search(page, target, start_date)  # 施設ごとに検索し直す（週の位置をリセット）
         if len(facility_names(page)) > 1:
-            before = first_cell_id(page)
             select_by_text(page, "#facility-select", facility)
-            try:
-                wait_week_loaded(page, before)
-            except PwTimeout:
-                wait_week_loaded(page)  # 表示が変わらない場合はそのまま読む
+            # 表の見出し（例「芝浦中央公園運動場 テニスコートＢ」）が切り替わるまで待つ
+            page.wait_for_function(
+                """f => {
+                    const c = document.querySelector('#week-info caption');
+                    const ok = !c || c.textContent.normalize('NFKC').replace(/\\s/g, '').includes(f);
+                    return ok && document.querySelector('#week-info td[id] img.calendar-status');
+                }""",
+                arg=norm(facility),
+                timeout=20000,
+            )
+            time.sleep(1)
 
         for w in range(weeks):
             for cell in page.evaluate(READ_WEEK_JS):
@@ -238,7 +268,7 @@ def scan_target(page, target: dict, start_date: str) -> list[dict]:
                 day = dt.date(int(ymd[:4]), int(ymd[4:6]), int(ymd[6:8]))
                 wd = WEEKDAYS[day.weekday()]
                 is_holiday = "holiday" in cell["dayClass"] and wd != "日"
-                time_label = norm(cell["time"])
+                time_label = time_label_of(cell["time"])
                 if not slot_wanted(rules, wd, is_holiday, time_label):
                     continue
                 day_label = f"{wd}・祝" if is_holiday else wd
@@ -249,6 +279,7 @@ def scan_target(page, target: dict, start_date: str) -> list[dict]:
                     "date": day.isoformat(),
                     "label": f"{day.month}/{day.day}({day_label}) {time_label}〜",
                     "count": cell["count"],
+                    "url": SITES[target.get("site", "tokyo")]["url"],
                 })
             if w < weeks - 1:
                 before = first_cell_id(page)
@@ -343,7 +374,8 @@ def build_message(slots: list[dict]) -> str:
             current = head
         count = f"（{s['count']}面）" if s["count"] else ""
         lines.append(f"・{s['label']}{count}")
-    lines.append(f"\n予約はこちら: {BASE_URL}")
+    for url in sorted({s.get("url", BASE_URL) for s in slots}):
+        lines.append(f"\n予約はこちら: {url}")
     return "\n".join(lines)
 
 

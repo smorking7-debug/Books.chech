@@ -251,6 +251,136 @@
           "times": []
         }
       ]
+    },
+    {
+      "site": "minato",
+      "sport": "テニス",
+      "park": "麻布運動場",
+      "facility": "",
+      "weeks": 5,
+      "rules": [
+        {
+          "days": [
+            "平日"
+          ],
+          "times": [
+            "19時",
+            "20時"
+          ]
+        },
+        {
+          "days": [
+            "土",
+            "日",
+            "祝"
+          ],
+          "times": []
+        }
+      ]
+    },
+    {
+      "site": "minato",
+      "sport": "テニス",
+      "park": "青山運動場",
+      "facility": "",
+      "weeks": 5,
+      "rules": [
+        {
+          "days": [
+            "平日"
+          ],
+          "times": [
+            "19時",
+            "20時"
+          ]
+        },
+        {
+          "days": [
+            "土",
+            "日",
+            "祝"
+          ],
+          "times": []
+        }
+      ]
+    },
+    {
+      "site": "minato",
+      "sport": "テニス",
+      "park": "芝浦中央公園運動場",
+      "facility": "",
+      "weeks": 5,
+      "rules": [
+        {
+          "days": [
+            "平日"
+          ],
+          "times": [
+            "19時",
+            "20時"
+          ]
+        },
+        {
+          "days": [
+            "土",
+            "日",
+            "祝"
+          ],
+          "times": []
+        }
+      ]
+    },
+    {
+      "site": "minato",
+      "sport": "テニス",
+      "park": "高松中学校",
+      "facility": "",
+      "weeks": 5,
+      "rules": [
+        {
+          "days": [
+            "平日"
+          ],
+          "times": [
+            "19時",
+            "20時"
+          ]
+        },
+        {
+          "days": [
+            "土",
+            "日",
+            "祝"
+          ],
+          "times": []
+        }
+      ]
+    },
+    {
+      "site": "minato",
+      "sport": "テニス",
+      "park": "青山中学校",
+      "facility": "",
+      "weeks": 5,
+      "rules": [
+        {
+          "days": [
+            "平日"
+          ],
+          "times": [
+            "19時",
+            "20時"
+          ]
+        },
+        {
+          "days": [
+            "土",
+            "日",
+            "祝"
+          ],
+          "times": []
+        }
+      ]
     }
   ]
 }
